@@ -31,7 +31,7 @@ configManager.on('configChanged', (config) => {
 setDebugEnabled(configManager.get('debug'));
 
 class WebSocketBridge extends Emitter {
-    constructor(connection, protocolVersion, macAddress, uuid, userData) {
+    constructor(connection, protocolVersion, macAddress, uuid, userData,realClientIp) {
         super();
         this.connection = connection;
         this.macAddress = macAddress;
@@ -40,6 +40,7 @@ class WebSocketBridge extends Emitter {
         this.wsClient = null;
         this.protocolVersion = protocolVersion;
         this.deviceSaidGoodbye = false;
+        this.realClientIp=realClientIp;
         this.initializeChatServer();
     }
 
@@ -85,7 +86,8 @@ class WebSocketBridge extends Emitter {
             const headers = {
                 'device-id': this.macAddress,
                 'protocol-version': '2',
-                'authorization': `Bearer ${authorization}`
+                'authorization': `Bearer ${authorization}`,
+                'device-ip': this.realClientIp
             };
             if (this.uuid) {
                 headers['client-id'] = this.uuid;
@@ -198,6 +200,9 @@ class MQTTConnection {
         // 创建协议处理器，并传入socket
         this.protocol = new MQTTProtocol(socket, configManager);
 
+        //设备状态
+        this.state = null;
+
         this.setupProtocolHandlers();
     }
 
@@ -246,7 +251,8 @@ class MQTTConnection {
             password: this.password,
             protocol: connectData.protocol,
             protocolLevel: connectData.protocolLevel,
-            keepAlive: connectData.keepAlive
+            keepAlive: connectData.keepAlive,
+            deviceIP: this.realClientIp
         });
 
         const parts = this.clientId.split('@@@');
@@ -272,7 +278,7 @@ class MQTTConnection {
         this.replyTo = `devices/p2p/${parts[1]}`;
 
         this.server.addConnection(this);
-        this.initializeDeviceTools();
+            this.initializeDeviceTools();
     }
 
     handleSubscribe(subscribeData) {
@@ -360,6 +366,10 @@ class MQTTConnection {
 
     sendMqttMessage(payload) {
         debug(`发送消息到 ${this.replyTo}: ${payload}`);
+        if (payload.includes('goodbye')) {
+            debug("设置state=idle")
+            this.state = 'idle';
+        }
         this.protocol.sendPublish(this.replyTo, payload, 0, false, false);
     }
 
@@ -401,7 +411,7 @@ class MQTTConnection {
             this.bridge.close();
             await new Promise(resolve => setTimeout(resolve, 100));
         }
-        this.bridge = new WebSocketBridge(this, json.version, this.macAddress, this.uuid, this.userData);
+        this.bridge = new WebSocketBridge(this, json.version, this.macAddress, this.uuid, this.userData,this.realClientIp);
         this.bridge.on('close', () => {
             const seconds = (Date.now() - this.udp.startTime) / 1000;
             console.log(`通话结束: ${this.clientId} Session: ${this.udp.session_id} Duration: ${seconds}s`);
@@ -449,11 +459,15 @@ class MQTTConnection {
                 }
                 return;
             }
+        }else if(json.type==="state"){
+            this.state=json.state;
         }
 
         if (!this.bridge) {
             if (json.type !== 'goodbye') {
                 this.sendMqttMessage(JSON.stringify({ type: 'goodbye', session_id: json.session_id }));
+            } else if (json.type === 'listen') {
+                return "设备未进入监听模式"
             }
             return;
         }
@@ -463,7 +477,7 @@ class MQTTConnection {
             this.bridge = null;
             return;
         }
-
+        
         this.bridge.sendJson(json);
     }
 
@@ -877,11 +891,12 @@ function authenticateRequest(req, res, next) {
 // 设备指令下发API - 支持MCP指令并返回设备响应
 app.post('/api/commands/:clientId', authenticateRequest, async (req, res) => {
     try {
+        debug('收到指令下发请求', req.body);
         const { clientId } = req.params;
         const command = req.body;
         const targetConnection = server.getConnectionById(clientId);
         if (!targetConnection) {
-            return res.status(500).json({ success: false, error: '设备未连接' });
+            return res.status(200).json({ success: false, error: '设备未连接' });
         }
 
         // 处理MCP类型的命令
@@ -894,17 +909,84 @@ app.post('/api/commands/:clientId', authenticateRequest, async (req, res) => {
                     data: result
                 });
             } catch (error) {
-                res.status(500).json({
+                res.status(200).json({
                     success: false,
                     error: error.message
                 });
             }
+        } else if(command.type === 'listen'){
+            try {
+                if(!targetConnection.isAlive())
+                {
+                    await targetConnection.sendMqttMessage(JSON.stringify({type:'system',command:'listening'}));
+                    // 等待设备状态变为listening
+                    const result = await new Promise((resolve) => {
+                        let elapsed = 0;
+                        const interval = setInterval(() => {
+                            elapsed++;
+                            debug(`设备状态: ${targetConnection.state}`);
+                            if (targetConnection.state === 'listening') {
+                                clearInterval(interval);
+                                resolve('listening');
+                            } else if (elapsed >= 10) {
+                                clearInterval(interval);
+                                resolve('timeout');
+                            }
+                        }, 1000);
+                    });
+
+                    if (result === 'timeout') {
+                        debug(`等待设备进入listening状态超时`);
+                        res.json({
+                            success: false,
+                            error: '等待设备进入listening状态超时'
+                        });
+                        return;
+                    }
+                }
+                const result = await targetConnection.parseOtherMessage(command);
+
+                res.json({
+                    success: true,
+                    data: result
+                });
+            } catch (error) {
+                res.status(200).json({
+                    success: false,
+                    error: error.message
+                });
+            }
+            
+        } else if(command.type === 'system'){
+            try {
+
+                const result = await targetConnection.sendMqttMessage(JSON.stringify(command));
+
+                res.json({
+
+                    success: true,
+
+                    data: result
+
+                });
+
+            } catch (error) {
+
+                res.status(200).json({
+
+                    success: false,
+
+                    error: error.message
+
+                });
+
+            }
         } else {
-            res.status(500).json({ success: false, error: '指令类型无效' });
+            res.status(200).json({ success: false, error: '指令类型无效' });
         }
     } catch (error) {
         console.error('处理指令下发错误:', error);
-        res.status(500).json({ success: false, error: error.message });
+        res.status(200).json({ success: false, error: error.message });
     }
 });
 
@@ -915,7 +997,7 @@ app.post('/api/devices/status', authenticateRequest, (req, res) => {
 
         // 验证参数
         if (!clientIds || !Array.isArray(clientIds)) {
-            return res.status(400).json({ error: 'clientIds必须是一个数组' });
+            return res.status(200).json({  success: false, error: 'clientIds必须是一个数组' });
         }
 
         // 构建设备状态map
@@ -931,7 +1013,7 @@ app.post('/api/devices/status', authenticateRequest, (req, res) => {
         res.json(deviceStatusMap);
     } catch (error) {
         console.error('处理设备状态查询错误:', error);
-        res.status(500).json({ error: error.message });
+        res.status(200).json({  success: false, error: error.message });
     }
 });
 
